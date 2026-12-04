@@ -24,8 +24,15 @@ import MetalFX
 /// A 30 fps game inside a 60 Hz HDMI signal arrives as A A B B C C …
 /// This compares a sparse grid of brightness samples with the previous frame.
 final class DuplicateDetector {
-    private var previous = [UInt8]()
+    // Capture cards add faint noise, so the console's repeated copy of a 30 fps frame is never identical,
+    // and a fixed threshold fails (measured: repeats taken for new frames → "game 40 fps", output 51–55).
+    // Instead: compare with the last NEW frame and learn the rhythm. A 30 fps game alternates low
+    // (repeat) / high (new) changes; only when that rhythm is clearly there are the low ones repeats.
+    // Without a rhythm (60 fps game, menus) only near-identical frames count as repeats.
+    private var lastUnique = [UInt8]()
     private var current = [UInt8]()
+    private var recent = [Double]()
+    private var framesSinceUnique = 0
     private let gridX = 160
     private let gridY = 90
 
@@ -43,8 +50,11 @@ final class DuplicateDetector {
                            : CVPixelBufferGetWidth(pixelBuffer)
         let height = planar ? CVPixelBufferGetHeightOfPlane(pixelBuffer, 0)
                             : CVPixelBufferGetHeight(pixelBuffer)
-        let rowBytes = planar ? min(width, bytesPerRow) : bytesPerRow
-        guard height > 0, rowBytes > 0 else { return false }
+        // Packed 4:2:2 (yuvs / 2vuy): luma is every other byte.
+        let format = CVPixelBufferGetPixelFormatType(pixelBuffer)
+        let step = planar ? 1 : 2
+        let lumaOffset = (!planar && format == kCVPixelFormatType_422YpCbCr8) ? 1 : 0   // 2vuy = Cb Y Cr Y
+        guard height > 0, width > 0 else { return false }
 
         let pixels = base.assumingMemoryBound(to: UInt8.self)
         current.removeAll(keepingCapacity: true)
@@ -52,22 +62,45 @@ final class DuplicateDetector {
             let y = min(height - 1, (j * height + height / 2) / gridY)
             let row = pixels + y * bytesPerRow
             for i in 0..<gridX {
-                let x = min(rowBytes - 1, (i * rowBytes + rowBytes / 2) / gridX)
-                current.append(row[x])
+                let x = min(width - 1, (i * width + width / 2) / gridX)
+                current.append(row[x * step + lumaOffset])
             }
         }
-        defer { swap(&previous, &current) }
-        guard previous.count == current.count else { return false }
+        guard lastUnique.count == current.count else { lastUnique = current; framesSinceUnique = 0; return false }
 
-        var changed = 0
-        var total = 0
+        var changed = 0, total = 0, big = 0
         for k in 0..<current.count {
-            let d = abs(Int(current[k]) - Int(previous[k]))
+            let d = abs(Int(current[k]) - Int(lastUnique[k]))
             total += d
-            if d > 10 { changed += 1 }
+            if d > 3 { changed += 1 }
+            if d > 10 { big += 1 }
         }
-        let mean = Double(total) / Double(current.count)
-        return changed < 3 && mean < 0.6
+        let fraction = Double(changed) / Double(current.count)
+        let identical = big < 3 && Double(total) / Double(current.count) < 0.6   // the original strict test
+
+        recent.append(fraction)
+        if recent.count > 24 { recent.removeFirst() }
+        framesSinceUnique += 1
+        var repeatFrame = identical
+        if recent.count >= 8 {
+            let sorted = recent.sorted(), half = sorted.count / 2
+            let lo = sorted[half / 2], hi = sorted[half + (sorted.count - half) / 2]
+            if hi >= 1.5 * lo + 0.0005 {
+                let thr = (max(lo, 1e-5) * hi).squareRoot()
+                var flips = 0
+                for i in 1..<recent.count where (recent[i] < thr) != (recent[i - 1] < thr) { flips += 1 }
+                if Double(flips) / Double(recent.count - 1) >= 0.75 {
+                    // One frame after a new one, a repeat is what the rhythm expects (HUD bits animating at
+                    // 60 fps can push it up); later, a frame must be pure noise to count as a repeat again,
+                    // so small real changes in a quiet scene don't freeze the picture.
+                    if framesSinceUnique == 1 { repeatFrame = fraction < max(thr, 0.55 * hi) }
+                    else if framesSinceUnique >= 3 { repeatFrame = fraction < lo * 1.5 + 0.0003 }
+                    else { repeatFrame = fraction < thr }
+                }
+            }
+        }
+        if !repeatFrame { swap(&lastUnique, &current); framesSinceUnique = 0 }
+        return repeatFrame
     }
 }
 
@@ -116,6 +149,12 @@ enum GeneratorError: Error, CustomStringConvertible {
 final class FrameGenerator {
     let width: Int
     let height: Int
+    /// Size the interpolator actually works at. Apple's interpolator has a fast path at 1280×720:
+    /// measured on an M2 ~4–5 ms per frame there vs ~17 ms at 1920×1080. Generated frames are scaled
+    /// back to the full size; real frames are never touched.
+    let genWidth: Int
+    let genHeight: Int
+    private var fullPool: CVPixelBufferPool?
     private let processor = VTFrameProcessor()
     private var sourcePool: CVPixelBufferPool?
     private var destinationPool: CVPixelBufferPool?
@@ -128,18 +167,22 @@ final class FrameGenerator {
     init(width: Int, height: Int, framesPerGap: Int) throws {
         self.width = width
         self.height = height
+        let fast = !UserDefaults.standard.bool(forKey: "fullSizeGeneration") && width * 9 == height * 16 && height > 720
+        genWidth = fast ? 1280 : width
+        genHeight = fast ? 720 : height
         self.framesPerGap = framesPerGap == 3 ? 3 : 1
         guard VTLowLatencyFrameInterpolationConfiguration.isSupported else { throw GeneratorError.unsupported }
         let maybeConfig: VTLowLatencyFrameInterpolationConfiguration? =
-            VTLowLatencyFrameInterpolationConfiguration(frameWidth: width,
-                                                        frameHeight: height,
+            VTLowLatencyFrameInterpolationConfiguration(frameWidth: genWidth,
+                                                        frameHeight: genHeight,
                                                         numberOfInterpolatedFrames: self.framesPerGap)
         guard let config = maybeConfig else { throw GeneratorError.configFailed }
         try processor.startSession(configuration: config)
 
-        sourcePool = FrameGenerator.makePool(config.sourcePixelBufferAttributes, width: width, height: height)
-        destinationPool = FrameGenerator.makePool(config.destinationPixelBufferAttributes, width: width, height: height)
-        guard sourcePool != nil, destinationPool != nil else { throw GeneratorError.poolFailed }
+        sourcePool = FrameGenerator.makePool(config.sourcePixelBufferAttributes, width: genWidth, height: genHeight)
+        destinationPool = FrameGenerator.makePool(config.destinationPixelBufferAttributes, width: genWidth, height: genHeight)
+        if genWidth != width { fullPool = FrameGenerator.makePool(config.destinationPixelBufferAttributes, width: width, height: height) }
+        guard sourcePool != nil, destinationPool != nil, genWidth == width || fullPool != nil else { throw GeneratorError.poolFailed }
 
         var session: VTPixelTransferSession?
         VTPixelTransferSessionCreate(allocator: kCFAllocatorDefault, pixelTransferSessionOut: &session)
@@ -244,8 +287,20 @@ final class FrameGenerator {
             return nil
         }
         sizeRejections = 0
-        for destination in destinations { CVBufferPropagateAttachments(current, destination) }
-        return destinations
+        var results = destinations
+        if let full = fullPool, let session = transferSession {     // back to the real frames' size
+            results = []
+            for small in destinations {
+                var out: CVPixelBuffer?
+                guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, full, &out) == kCVReturnSuccess, let big = out,
+                      VTPixelTransferSessionTransferImage(session, from: small, to: big) == noErr else {
+                    lastError = "Couldn't scale the generated frame back up"; return nil
+                }
+                results.append(big)
+            }
+        }
+        for destination in results { CVBufferPropagateAttachments(current, destination) }
+        return results
     }
 }
 
@@ -1696,6 +1751,9 @@ final class CaptureController: NSObject, AVCaptureVideoDataOutputSampleBufferDel
             if dims.width == 1920 && dims.height == 1080 { score += 5_000 }
             else if dims.height <= 1080 { score += Int(dims.height) }
             if !isMJPEG { score += 500 }
+            // Planar 4:2:0 is half the USB data of packed 4:2:2: cheap cards reach a true 60 fps only this
+            // way (measured 60.0 vs 58.5–59.3), and it's what the pipeline uses anyway (no conversion).
+            if subtype == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange || subtype == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange { score += 100 }
             if best == nil || score > best!.2 { best = (format, range, score) }
         }
         if let best { return (best.0, best.1) }
@@ -2017,10 +2075,12 @@ final class CaptureController: NSObject, AVCaptureVideoDataOutputSampleBufferDel
                 outputCount += generated.count
                 generatedCount += generated.count
                 checkCounter += 1
-                if checkCounter % 30 == 0 { checkGenerated(previous.buffer, generated[generated.count / 2], source) }
+                if checkCounter % 30 == 0, generator.genWidth == generator.width {
+                    checkGenerated(previous.buffer, generated[generated.count / 2], source)
+                }
             }
         }
-        deliver(source, at: time)
+        deliver(frame, at: time)       // the real frame at full size (source may be the 720p copy)
         noteReady(contentTime: time)
         outputCount += 1
         previousSource = (source, time)
@@ -2328,6 +2388,12 @@ final class CaptureController: NSObject, AVCaptureVideoDataOutputSampleBufferDel
         slowestMs = 0
         statsStart = now
 
+        if CommandLine.arguments.contains("--log") {
+            let line = "[\(Date())] \(text.replacingOccurrences(of: "\n", with: " | "))\n"
+            let url = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Logs/Smooth60.log")
+            if let h = try? FileHandle(forWritingTo: url) { h.seekToEndOfFile(); h.write(line.data(using: .utf8)!); try? h.close() }
+            else { try? line.write(to: url, atomically: true, encoding: .utf8) }
+        }
         if let callback = onStats {
             let snapshot = live
             Task { @MainActor in callback(simple, text, snapshot) }
@@ -2948,6 +3014,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         if defaults.bool(forKey: "streamOutput") { setStreamOutput(true) }
         NSApp.activate(ignoringOtherApps: true)
         detectMacInBackground()
+        if CommandLine.arguments.contains("--autostart") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                guard let self, !self.running else { return }
+                self.startPlaying()
+            }
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
