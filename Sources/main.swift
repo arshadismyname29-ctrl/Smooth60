@@ -19,6 +19,131 @@ import VideoToolbox
 import Metal
 import MetalFX
 
+// MARK: - Detail restore for generated frames
+
+/// Generated frames are made at 720p (the interpolator's fast path) and scaled to 1080p, so they lack the
+/// fine detail of the real 1080p frames around them. This puts it back: detail = real 1080p luma minus that
+/// same frame's 720p copy (exactly what 720p lost), averaged over the frame before and after. Where the two
+/// real frames disagree (motion), the detail fades out so moving edges never get ghost copies.
+final class DetailRestorer {
+    private let device: MTLDevice
+    private let queue: MTLCommandQueue
+    private let pipeline: MTLComputePipelineState
+    private let sampler: MTLSamplerState
+    private var cache: CVMetalTextureCache?
+    private var scratch: MTLTexture?
+
+    init?() {
+        guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else { return nil }
+        let source = """
+        #include <metal_stdlib>
+        using namespace metal;
+        kernel void restore(texture2d<float, access::write> gen [[texture(0)]],
+                            texture2d<float, access::read> genIn [[texture(5)]],
+                            texture2d<float, access::read> aFull [[texture(1)]],
+                            texture2d<float, access::read> bFull [[texture(2)]],
+                            texture2d<float> aSmall [[texture(3)]],
+                            texture2d<float> bSmall [[texture(4)]],
+                            sampler sm [[sampler(0)]],
+                            constant float &strength [[buffer(0)]],
+                            constant float &sharpen [[buffer(1)]],
+                            uint2 gid [[thread_position_in_grid]]) {
+            if (gid.x >= gen.get_width() || gid.y >= gen.get_height()) return;
+            float2 uv = (float2(gid) + 0.5) / float2(gen.get_width(), gen.get_height());
+            float sa = aSmall.sample(sm, uv).r, sb = bSmall.sample(sm, uv).r;
+            float w = 1.0 - smoothstep(0.02, 0.08, abs(sa - sb));          // still → 1, moving → 0
+            float detail = 0.5 * ((aFull.read(gid).r - sa) + (bFull.read(gid).r - sb));
+            uint2 mx = uint2(gen.get_width() - 1, gen.get_height() - 1);
+            float c = genIn.read(gid).r;
+            float n = genIn.read(uint2(gid.x, max(gid.y, 1u) - 1)).r, s = genIn.read(uint2(gid.x, min(gid.y + 1, mx.y))).r;
+            float e = genIn.read(uint2(min(gid.x + 1, mx.x), gid.y)).r, wv = genIn.read(uint2(max(gid.x, 1u) - 1, gid.y)).r;
+            // Where things move (no real detail to borrow), sharpen the generated picture itself instead,
+            // limited to its neighbours' range so edges never ring.
+            float sharp = c + sharpen * (1.0 - w) * (c - 0.25 * (n + s + e + wv));
+            sharp = clamp(sharp, min(min(n, s), min(e, wv)), max(max(n, s), max(e, wv)));
+            float y = mix(c, sharp, step(1e-4, sharpen)) + strength * w * detail;
+            gen.write(float4(clamp(y, 0.0, 1.0)), gid);
+        }
+        """
+        guard let library = try? device.makeLibrary(source: source, options: nil),
+              let function = library.makeFunction(name: "restore"),
+              let pipeline = try? device.makeComputePipelineState(function: function) else { return nil }
+        let sd = MTLSamplerDescriptor(); sd.minFilter = .linear; sd.magFilter = .linear
+        sd.sAddressMode = .clampToEdge; sd.tAddressMode = .clampToEdge
+        guard let sampler = device.makeSamplerState(descriptor: sd) else { return nil }
+        self.device = device; self.queue = queue; self.pipeline = pipeline; self.sampler = sampler
+        CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &cache)
+        if cache == nil { return nil }
+    }
+
+    private func luma(_ buffer: CVPixelBuffer) -> CVMetalTexture? {
+        guard let cache, CVPixelBufferIsPlanar(buffer) else { return nil }
+        var t: CVMetalTexture?
+        CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, buffer, nil, .r8Unorm,
+                                                  CVPixelBufferGetWidthOfPlane(buffer, 0),
+                                                  CVPixelBufferGetHeightOfPlane(buffer, 0), 0, &t)
+        return t
+    }
+
+    /// Adds the real frames' fine detail to the generated full-size frames, in place. Returns false if it couldn't.
+    func restore(_ generated: [CVPixelBuffer], previousFull: CVPixelBuffer, currentFull: CVPixelBuffer,
+                 previousSmall: CVPixelBuffer, currentSmall: CVPixelBuffer, strength: Float = 1, sharpen: Float = 0.6) -> Bool {
+        guard let af = luma(previousFull), let bf = luma(currentFull),
+              let asm = luma(previousSmall), let bsm = luma(currentSmall),
+              let cb = queue.makeCommandBuffer() else { return false }
+        var keep = [af, bf, asm, bsm]
+        for g in generated {
+            guard CVPixelBufferGetWidth(g) == CVPixelBufferGetWidth(previousFull),
+                  CVPixelBufferGetHeight(g) == CVPixelBufferGetHeight(previousFull),
+                  let gt = luma(g), let gtex = CVMetalTextureGetTexture(gt) else { return false }
+            keep.append(gt)
+            // The kernel reads neighbours, so it reads a copy and writes the frame itself.
+            if scratch == nil || scratch!.width != gtex.width || scratch!.height != gtex.height {
+                let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r8Unorm, width: gtex.width, height: gtex.height, mipmapped: false)
+                d.usage = [.shaderRead]; d.storageMode = .private
+                scratch = device.makeTexture(descriptor: d)
+            }
+            guard let scratch, let blit = cb.makeBlitCommandEncoder() else { return false }
+            blit.copy(from: gtex, to: scratch)
+            blit.endEncoding()
+            guard let enc = cb.makeComputeCommandEncoder() else { return false }
+            enc.setComputePipelineState(pipeline)
+            for (i, t) in [gt, af, bf, asm, bsm].enumerated() { enc.setTexture(CVMetalTextureGetTexture(t), index: i) }
+            enc.setTexture(scratch, index: 5)
+            enc.setSamplerState(sampler, index: 0)
+            var s = strength, sh = sharpen
+            enc.setBytes(&s, length: 4, index: 0)
+            enc.setBytes(&sh, length: 4, index: 1)
+            enc.dispatchThreads(MTLSize(width: CVPixelBufferGetWidth(g), height: CVPixelBufferGetHeight(g), depth: 1),
+                                threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+            enc.endEncoding()
+        }
+        cb.commit()
+        cb.waitUntilCompleted()
+        _ = keep
+        return cb.status == .completed
+    }
+}
+
+/// Fine-detail measure: mean absolute difference between horizontally adjacent luma samples on a sparse
+/// set of rows. Used to compare generated frames with real ones (stats only).
+func detailEnergy(_ buffer: CVPixelBuffer) -> Double {
+    CVPixelBufferLockBaseAddress(buffer, .readOnly); defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+    guard CVPixelBufferIsPlanar(buffer), let base = CVPixelBufferGetBaseAddressOfPlane(buffer, 0) else { return 0 }
+    let p = base.assumingMemoryBound(to: UInt8.self)
+    let w = CVPixelBufferGetWidthOfPlane(buffer, 0), h = CVPixelBufferGetHeightOfPlane(buffer, 0)
+    let bpr = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
+    var sum = 0, n = 0
+    var y = h / 20
+    while y < h - h / 20 {
+        let row = p + y * bpr
+        for x in 1..<w { sum += abs(Int(row[x]) - Int(row[x - 1])) }
+        n += w - 1
+        y += h / 54
+    }
+    return n > 0 ? Double(sum) / Double(n) : 0
+}
+
 // MARK: - Duplicate frame detection
 
 /// A 30 fps game inside a 60 Hz HDMI signal arrives as A A B B C C …
@@ -1600,6 +1725,10 @@ final class CaptureController: NSObject, AVCaptureVideoDataOutputSampleBufferDel
     private var generatorRestarts = 0          // fresh sessions tried since the last success
     private var generateAt1080 = false         // big inputs (4K) that the engine refused: generate at 1080p
     private var previousSource: (buffer: CVPixelBuffer, time: CMTime)?
+    private var previousFull: CVPixelBuffer?                 // processing queue: the real frame at full size
+    private lazy var restorer = DetailRestorer()             // processing queue
+    private var restoreMsTotal = 0.0, restoreCount = 0
+    private var detailGen = 0.0, detailReal = 0.0, detailSamples = 0
     private var tick = 0
     // Delay tuning: how long after capture each frame is actually ready to show.
     private var displayRefresh = 60
@@ -2066,6 +2195,19 @@ final class CaptureController: NSObject, AVCaptureVideoDataOutputSampleBufferDel
                 generatorFailures = 0
                 generatorRestarts = 0
             }
+            // 720p generation: give the generated frames back the real frames' 1080p detail.
+            if let generated, !generated.isEmpty, generator.genWidth != generator.width,
+               !UserDefaults.standard.bool(forKey: "noDetailRestore"),
+               let prevFull = previousFull, let restorer {
+                let t0 = CACurrentMediaTime()
+                if restorer.restore(generated, previousFull: prevFull, currentFull: frame,
+                                    previousSmall: previous.buffer, currentSmall: source) {
+                    restoreMsTotal += (CACurrentMediaTime() - t0) * 1000; restoreCount += 1
+                }
+            }
+            if let generated, !generated.isEmpty, checkCounter % 15 == 0 {
+                detailGen += detailEnergy(generated[0]); detailReal += detailEnergy(frame); detailSamples += 1
+            }
             if let generated, !generated.isEmpty {
                 for (i, frame) in generated.enumerated() {
                     let t = FrameGenerator.time(i, of: generated.count, from: previous.time, to: time)
@@ -2084,6 +2226,7 @@ final class CaptureController: NSObject, AVCaptureVideoDataOutputSampleBufferDel
         noteReady(contentTime: time)
         outputCount += 1
         previousSource = (source, time)
+        previousFull = frame
     }
 
     private var audioSyncMs = 0.0          // audioQueue only: user fine-tune (+ = later)
@@ -2317,6 +2460,14 @@ final class CaptureController: NSObject, AVCaptureVideoDataOutputSampleBufferDel
             mode += "\nCheck: \(ok)/\(checkResults.count) OK (last: \(checkResults.last!)) · \(lastCheckDetail)"
         }
 
+        if restoreCount > 0 || detailSamples > 0 {
+            mode += String(format: "\nDetail restore: %.1f ms", restoreCount > 0 ? restoreMsTotal / Double(restoreCount) : 0)
+            if detailSamples > 0 && detailReal > 0 {
+                mode += String(format: " · generated frames have %.0f%% of the real frames' fine detail", 100 * detailGen / detailReal)
+            }
+        }
+        restoreMsTotal = 0; restoreCount = 0
+        if detailSamples >= 20 { detailGen = 0; detailReal = 0; detailSamples = 0 }
         let late = lateFrames
         lateFrames = 0
         tuneDelay()
